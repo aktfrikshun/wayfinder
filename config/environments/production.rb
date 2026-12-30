@@ -85,6 +85,11 @@ Rails.application.configure do
   # Enable DNS rebinding protection and other `Host` header attacks.
   config.hosts << "wayfinder.frikshun.com"
   config.hosts << "wayfinder-frikshun.fly.dev"
+  # Permit a deliberately configured, exact private staging hostname.
+  if (host = ENV["WAYFINDER_ALLOWED_HOST"]).present?
+    raise "Invalid WAYFINDER_ALLOWED_HOST" unless host.match?(/\A[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?\z/)
+    config.hosts << host
+  end
   config.middleware.insert_before(
     0,
     CanonicalHostRedirector,

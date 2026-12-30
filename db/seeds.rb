@@ -1,3 +1,5 @@
+abort "Development-only seeds must not run in production or staging" if Rails.env.production?
+
 allen_family = Family.find_or_create_by!(name: "Allen Family")
 
 parent = Parent.find_or_create_by!(email: "allen@example.com") do |p|

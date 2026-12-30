@@ -49,3 +49,8 @@
 # Ignore Docker-related files
 /.dockerignore
 /Dockerfile*
+
+# Container runtime does not need test fixtures or developer-only docs.
+/spec/
+/docs/
+/.vscode/

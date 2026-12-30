@@ -1,0 +1,122 @@
+name: FrikServer staging container
+
+on:
+  push:
+    branches: [frikserver-staging]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frikserver-image-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    if: github.ref == 'refs/heads/frikserver-staging'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: wayfinder_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d wayfinder_test"
+          --health-interval=5s --health-timeout=5s --health-retries=10
+    env:
+      RAILS_ENV: test
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/wayfinder_test
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/wayfinder_test
+      POSTMARK_WEBHOOK_SECRET: test-secret
+      OPENAI_API_KEY: test-key
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b
+        with:
+          ruby-version: .ruby-version
+          bundler-cache: true
+      - run: bundle exec rails db:migrate
+      - run: bundle exec rspec
+
+  image:
+    needs: test
+    if: github.ref == 'refs/heads/frikserver-staging'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build immutable candidate and smoke test
+        shell: bash
+        env:
+          IMAGE: ghcr.io/aktfrikshun/wayfinder:${{ github.sha }}
+          REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker build --pull --platform linux/amd64 \
+            --label org.opencontainers.image.source=https://github.com/aktfrikshun/wayfinder \
+            --label "org.opencontainers.image.revision=$REVISION" -t "$IMAGE" .
+          trap 'docker rm -f wf-smoke-web wf-smoke-db >/dev/null 2>&1 || true; docker network rm wf-smoke >/dev/null 2>&1 || true' EXIT
+          docker network create --internal wf-smoke
+          docker pull postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+          docker run --pull=never -d --name wf-smoke-db --network wf-smoke \
+            -e POSTGRES_PASSWORD=smoke-only -e POSTGRES_DB=wayfinder_smoke \
+            postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+          for n in $(seq 1 30); do
+            docker exec wf-smoke-db pg_isready -U postgres -d wayfinder_smoke && break
+            sleep 2
+          done
+          docker exec wf-smoke-db pg_isready -U postgres -d wayfinder_smoke
+          docker run -d --name wf-smoke-web --network wf-smoke \
+            -e DATABASE_URL=postgres://postgres:smoke-only@wf-smoke-db:5432/wayfinder_smoke \
+            -e "SECRET_KEY_BASE=$(openssl rand -hex 64)" \
+            -e ACTIVE_STORAGE_SERVICE=local -e WAYFINDER_ALLOWED_HOST=localhost \
+            "$IMAGE"
+          for n in $(seq 1 45); do
+            if docker exec wf-smoke-web curl -fsS -H 'Host: localhost' http://127.0.0.1/up; then
+              docker exec wf-smoke-web sh -c 'command -v tesseract && command -v pdftoppm'
+              test "$(docker exec wf-smoke-db psql -U postgres -d wayfinder_smoke -Atc 'SELECT count(*) FROM users')" = 0
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs wf-smoke-web
+          exit 1
+      - name: Publish tested commit tag only
+        shell: bash
+        env:
+          IMAGE: ghcr.io/aktfrikshun/wayfinder:${{ github.sha }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
+          docker push "$IMAGE"
+          repo_image=ghcr.io/aktfrikshun/wayfinder
+          ref=$(docker image inspect "$IMAGE" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep -F "$repo_image@")
+          digest=${ref#*@}
+          [[ "$ref" == "$repo_image@$digest" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_REF_NAME" == frikserver-staging ]]
+          jq -n --arg repository "$GITHUB_REPOSITORY" --arg branch "$GITHUB_REF_NAME" \
+            --arg commit "$GITHUB_SHA" --arg image "$repo_image" --arg digest "$digest" \
+            '{repository:$repository,branch:$branch,commit:$commit,image:$image,digest:$digest}' > deployment.json
+          printf '%s\n' "$ref" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish deployment receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: frikserver-deploy-${{ github.sha }}
+          path: deployment.json
+          if-no-files-found: error
+          retention-days: 7
