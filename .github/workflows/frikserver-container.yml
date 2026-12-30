@@ -16,34 +16,42 @@ jobs:
     if: github.ref == 'refs/heads/frikserver-staging'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: wayfinder_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U postgres -d wayfinder_test"
-          --health-interval=5s --health-timeout=5s --health-retries=10
     env:
       RAILS_ENV: test
-      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/wayfinder_test
-      DATABASE_URL: postgres://postgres:postgres@localhost:5432/wayfinder_test
-      POSTMARK_WEBHOOK_SECRET: test-secret
-      OPENAI_API_KEY: test-key
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Start disposable test PostgreSQL with fresh local credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          postmark_fixture="$(openssl rand -hex 24)"
+          openai_fixture="not-a-real-key-$(openssl rand -hex 12)"
+          printf '::add-mask::%s\n' "$POSTGRES_PASSWORD" "$postmark_fixture" "$openai_fixture"
+          docker run -d --name wf-test-db -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD -e POSTGRES_DB=wayfinder_test \
+            postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+          for n in $(seq 1 30); do
+            docker exec wf-test-db pg_isready -U postgres -d wayfinder_test && break
+            sleep 2
+          done
+          docker exec wf-test-db pg_isready -U postgres -d wayfinder_test
+          test_database_url="postgres://postgres:${POSTGRES_PASSWORD}@localhost:5432/wayfinder_test"
+          {
+            printf 'TEST_DATABASE_URL=%s\nDATABASE_URL=%s\n' "$test_database_url" "$test_database_url"
+            printf 'POSTMARK_WEBHOOK_SECRET=%s\nOPENAI_API_KEY=%s\n' "$postmark_fixture" "$openai_fixture"
+          } >> "$GITHUB_ENV"
       - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b
         with:
           ruby-version: .ruby-version
           bundler-cache: true
       - run: bundle exec rails db:migrate
       - run: bundle exec rspec
+      - name: Remove disposable test database
+        if: always()
+        run: docker rm -fv wf-test-db >/dev/null 2>&1 || true
 
   image:
     needs: test
@@ -70,8 +78,12 @@ jobs:
           trap 'docker rm -f wf-smoke-web wf-smoke-db >/dev/null 2>&1 || true; docker network rm wf-smoke >/dev/null 2>&1 || true' EXIT
           docker network create --internal wf-smoke
           docker pull postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          export SECRET_KEY_BASE="$(openssl rand -hex 64)"
+          printf '::add-mask::%s\n' "$POSTGRES_PASSWORD" "$SECRET_KEY_BASE"
+          export DATABASE_URL="postgres://postgres:${POSTGRES_PASSWORD}@wf-smoke-db:5432/wayfinder_smoke"
           docker run --pull=never -d --name wf-smoke-db --network wf-smoke \
-            -e POSTGRES_PASSWORD=smoke-only -e POSTGRES_DB=wayfinder_smoke \
+            -e POSTGRES_PASSWORD -e POSTGRES_DB=wayfinder_smoke \
             postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
           for n in $(seq 1 30); do
             docker exec wf-smoke-db pg_isready -U postgres -d wayfinder_smoke && break
@@ -79,8 +91,8 @@ jobs:
           done
           docker exec wf-smoke-db pg_isready -U postgres -d wayfinder_smoke
           docker run -d --name wf-smoke-web --network wf-smoke \
-            -e DATABASE_URL=postgres://postgres:smoke-only@wf-smoke-db:5432/wayfinder_smoke \
-            -e "SECRET_KEY_BASE=$(openssl rand -hex 64)" \
+            -e DATABASE_URL \
+            -e SECRET_KEY_BASE \
             -e ACTIVE_STORAGE_SERVICE=local -e WAYFINDER_ALLOWED_HOST=localhost \
             "$IMAGE"
           for n in $(seq 1 45); do
