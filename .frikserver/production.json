@@ -1,0 +1,7 @@
+{
+  "repository": "aktfrikshun/wayfinder",
+  "staging_commit": "a51b8dfb48c171a25c5adaf7ea19e1a94c4eb67f",
+  "staging_run_id": 52998690950,
+  "image": "ghcr.io/aktfrikshun/wayfinder",
+  "digest": "sha256:4aa5b554884408490b6cbc1967b5a5993ee4e2f3819a95f46d833e86bba65a4f"
+}
